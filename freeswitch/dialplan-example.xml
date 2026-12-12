@@ -1,0 +1,11 @@
+<!-- Example actions to insert in your existing XML dialplan.
+     Replace ASR_IP with the private address of the ASR VM.
+     Use on an answered channel with media, once per call.
+     For mono: replace /audio/ with /mono/ and stereo with mono.
+     Do not create a second bridge or answer solely for ASR. -->
+<include>
+  <action application="set" data="STREAM_BUFFER_SIZE=100"/>
+  <action application="set" data="STREAM_SUPPRESS_LOG=true"/>
+  <action application="set" data="asr_result=${uuid_audio_stream(${uuid} start ws://ASR_IP:9000/audio/fs01/${uuid} stereo 8k)}"/>
+  <action application="log" data="INFO ASR start: ${asr_result}"/>
+</include>
