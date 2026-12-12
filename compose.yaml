@@ -1,0 +1,41 @@
+services:
+  tone:
+    build: ./tone
+    image: local/tone-greedy:0.1.0
+    restart: unless-stopped
+    cpus: 1.6
+    mem_limit: 2500m
+    ports:
+      - '127.0.0.1:8080:8080'
+    healthcheck:
+      test: ['CMD', '/venv/bin/python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/", timeout=3).close()']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+  gateway:
+    build: ./gateway
+    image: local/tone-gateway:1.0
+    restart: unless-stopped
+    depends_on:
+      tone:
+        condition: service_healthy
+    cpus: 0.4
+    mem_limit: 192m
+    environment:
+      TONE_WS: ws://tone:8080/api/ws
+      BIND_HOST: 0.0.0.0
+      BIND_PORT: '9000'
+      MAX_CALLS: '${MAX_CALLS:-1}'
+    ports:
+      - '${ASR_BIND_IP:-127.0.0.1}:9000:9000'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
