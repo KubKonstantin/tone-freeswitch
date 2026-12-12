@@ -1,0 +1,21 @@
+digraph G {
+ graph [rankdir=TB, bgcolor="white", pad="0.35", nodesep="0.35", ranksep="0.42", fontname="DejaVu Sans", labelloc=t, label="T-one + FreeSWITCH | Потоковая транскрибация", fontsize=21, splines=polyline];
+ node [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=11, color="#A5B6C5", fillcolor="#F5F8FB", margin="0.18,0.12"];
+ edge [fontname="DejaVu Sans", fontsize=10, color="#527086", fontcolor="#355269", arrowsize=.75];
+ subgraph cluster_fs { label="Существующая АТС (вне Docker)"; fontname="DejaVu Sans"; color="#C6D4DE"; style=rounded;
+ caller [label="Клиент"]; operator [label="Оператор"];
+ {rank=same; caller; operator;}
+ fs [label="FreeSWITCH\nОбычный SIP/RTP-разговор"];
+ capture [label="XML-диалплан → mod_audio_stream\nКопия аудио, без ESL"];
+ caller -> fs [dir=both]; operator -> fs [dir=both]; fs -> capture [label="media bug"];
+ }
+ subgraph cluster_vm { label="ASR VM · 2 vCPU / 4 ГБ RAM · Docker Compose"; fontname="DejaVu Sans"; color="#9FB7C7"; style=rounded;
+ gateway [label="Контейнер gateway · :9000\nРазделение PCM16 stereo → 2 mono", fillcolor="#E8F4FC"];
+ tone [label="Контейнер tone · :8080\nT-one / ONNX Runtime / Greedy\nОдна модель, отдельные состояния ch0 и ch1", fillcolor="#E6F3EB"];
+ output [label="JSON-транскрипции\nUUID · ch0/ch1 · текст · время\nstdout / Docker logs", fillcolor="#F5F8FB"];
+ gateway -> tone [label="2 WS /api/ws · PCM16 8 kHz", color="#287F9D"];
+ tone -> gateway [label="ready / transcript", color="#287F9D", constraint=false];
+ gateway -> output [label="результаты"];
+ }
+ capture -> gateway [label="WS :9000/audio/fs01/UUID\nPCM16 8 кГц stereo", penwidth=1.5];
+}
