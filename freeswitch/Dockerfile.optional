@@ -1,0 +1,13 @@
+# Optional template only: not used by compose.yaml.
+# Supply your own existing Debian-based FreeSWITCH image and compatible .deb.
+ARG FS_BASE
+FROM ${FS_BASE}
+USER root
+COPY mod-audio-stream.deb /tmp/mod-audio-stream.deb
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/mod-audio-stream.deb \
+    && rm -rf /var/lib/apt/lists/* /tmp/mod-audio-stream.deb
+# Restore the original image's runtime user if it is not root.
+ARG FS_RUNTIME_USER=root
+USER ${FS_RUNTIME_USER}
+# Inherits entrypoint/CMD and configuration from the base image.
