@@ -1,10 +1,16 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: '20m'
+    max-file: '3'
 services:
   tone:
+    profiles: ['tone']
     build: ./tone
     image: local/tone-greedy:0.1.0
     restart: unless-stopped
-    cpus: 1.6
-    mem_limit: 2500m
+    cpus: ${TONE_CPUS:-1.6}
+    mem_limit: ${TONE_MEMORY:-2500m}
     ports:
       - '127.0.0.1:8080:8080'
     healthcheck:
@@ -13,29 +19,47 @@ services:
       timeout: 5s
       retries: 5
       start_period: 90s
-    logging:
-      driver: json-file
-      options:
-        max-size: '10m'
-        max-file: '3'
-  gateway:
-    build: ./gateway
-    image: local/tone-gateway:1.0
+    logging: *logging
+  gigaam:
+    profiles: ['gigaam']
+    build: ./gigaam
+    image: local/gigaam-v4:dev
     restart: unless-stopped
-    depends_on:
-      tone:
-        condition: service_healthy
+    cpus: ${GIGAAM_CPUS:-1.6}
+    mem_limit: ${GIGAAM_MEMORY:-2800m}
+    environment:
+      GIGAAM_CONTEXT_MS: ${GIGAAM_CONTEXT_MS:-320}
+      GIGAAM_THREADS: ${GIGAAM_THREADS:-2}
+      GIGAAM_REVISION: ${GIGAAM_REVISION:-rnnt}
+    volumes:
+      - gigaam-cache:/cache/hf
+    ports:
+      - '127.0.0.1:8081:8081'
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=3).close()']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15m
+    logging: *logging
+  gateway:
+    profiles: ['tone', 'gigaam']
+    build: ./gateway
+    image: local/tone-gateway:dev
+    restart: unless-stopped
     cpus: 0.4
     mem_limit: 192m
     environment:
+      ASR_BACKEND: ${ASR_BACKEND:-tone}
       TONE_WS: ws://tone:8080/api/ws
+      GIGAAM_WS: ws://gigaam:8081/api/ws
       BIND_HOST: 0.0.0.0
       BIND_PORT: '9000'
-      MAX_CALLS: '${MAX_CALLS:-1}'
+      MAX_CALLS: ${MAX_CALLS:-1}
+      ASR_TIMEOUT: ${ASR_TIMEOUT:-30}
+      QUEUE_SECONDS: ${QUEUE_SECONDS:-5}
     ports:
       - '${ASR_BIND_IP:-127.0.0.1}:9000:9000'
-    logging:
-      driver: json-file
-      options:
-        max-size: '10m'
-        max-file: '3'
+    logging: *logging
+volumes:
+  gigaam-cache:

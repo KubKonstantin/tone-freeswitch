@@ -1,4 +1,4 @@
-"""Mock upstream integration test. Run with Python 3.11+ and websockets==15.0.1."""
+"""WebSocket contract tests with synthetic upstreams; no model download."""
 import asyncio
 import importlib.util
 import json
@@ -11,35 +11,77 @@ spec = importlib.util.spec_from_file_location('gateway', Path(__file__).parents[
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
+
 async def main():
     seen = []
-    async def upstream(ws):
-        await ws.send(json.dumps({'event': 'ready'}))
-        data = bytearray()
-        async for part in ws:
-            if not part:
-                seen.append(bytes(data))
-                await ws.send(json.dumps({'event':'transcript','phrase':{'text':'test','start_time':0,'end_time':1}}))
-                await ws.close()
-                return
-            data.extend(part)
-            await ws.send(json.dumps({'event':'ready'}))
-    async with serve(upstream, '127.0.0.1', 0) as a:
-        g.ASR = f'ws://127.0.0.1:{a.sockets[0].getsockname()[1]}'
-        g.LIMIT = 1
-        async with serve(g.handler, '127.0.0.1', 0) as b:
-            root = f'ws://127.0.0.1:{b.sockets[0].getsockname()[1]}'
-            uuid = '11111111-1111-4111-8111-111111111111'
-            for mode, payload, expected in [
-                ('mono',struct.pack('<2h', 1, 2), [struct.pack('<2h',1,2)]),
-                ('audio',struct.pack('<4h',1,10,2,20), [struct.pack('<2h',1,2),struct.pack('<2h',10,20)])]:
-                seen.clear()
-                async with connect(f'{root}/{mode}/fs01/{uuid}') as ws:
-                    await ws.send(payload)
-                    await ws.send(b'')
-                    await ws.wait_closed()
-                assert sorted(seen) == sorted(expected), (mode, seen)
-                assert g.active == 0
-    print('MONO + STEREO + EOF OK')
+    records = []
+    g.record = lambda **fields: records.append(fields)
 
-asyncio.run(main())
+    def upstream(model, fail=False):
+        async def handler(ws):
+            await ws.send(json.dumps({'event': 'ready'}))
+            data = bytearray()
+            async for part in ws:
+                if fail:
+                    await ws.close(1011)
+                    return
+                if not part:
+                    seen.append((model, bytes(data)))
+                    await ws.send(json.dumps({'event':'transcript','phrase':{'text':'test','start_time':0,'end_time':1}}))
+                    if model == 'gigaam':
+                        await ws.send(json.dumps({'event':'done'}))
+                    await ws.close()
+                    return
+                data.extend(part)
+                await ws.send(json.dumps({'event':'ready'}))
+        return handler
+
+    async with (serve(upstream('tone'), '127.0.0.1', 0) as a,
+                serve(upstream('gigaam'), '127.0.0.1', 0) as b,
+                serve(upstream('gigaam', True), '127.0.0.1', 0) as bad):
+        g.URLS = {'tone': f'ws://127.0.0.1:{a.sockets[0].getsockname()[1]}',
+                  'gigaam': f'ws://127.0.0.1:{b.sockets[0].getsockname()[1]}'}
+        async with serve(g.handler, '127.0.0.1', 0) as gateway:
+            root = f'ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}'
+            for backend in ('tone', 'gigaam', 'both'):
+                g.ASR_BACKEND = backend
+                for route, payload, expected in [
+                    ('mono',struct.pack('<2h', 1, 2), [struct.pack('<2h',1,2)]),
+                    ('audio',struct.pack('<4h',1,10,2,20), [struct.pack('<2h',1,2),struct.pack('<2h',10,20)])]:
+                    seen.clear()
+                    records.clear()
+                    async with connect(f'{root}/{route}/fs01/11111111-1111-4111-8111-111111111111') as ws:
+                        await ws.send(payload)
+                        await ws.send(b'')
+                        await ws.wait_closed()
+                    assert sorted(seen) == sorted((model, pcm) for model in g.selected() for pcm in expected), seen
+                    assert g.active == 0
+                    ends = [r for r in records if r['event']=='stream_end']
+                    assert len(ends) == len(expected)*len(g.selected())
+                    assert all(r['status']=='ok' and r['first_text_ms'] is not None for r in ends)
+
+            # A broken shadow backend doesn't interrupt T-one.
+            g.ASR_BACKEND = 'both'
+            g.URLS['gigaam'] = f'ws://127.0.0.1:{bad.sockets[0].getsockname()[1]}'
+            records.clear()
+            async with connect(f'{root}/mono/fs01/11111111-1111-4111-8111-111111111111') as ws:
+                await ws.send(b'\x01\x00')
+                await ws.send(b'')
+                await ws.wait_closed()
+            ends = {r['model']:r['status'] for r in records if r['event']=='stream_end'}
+            assert ends == {'tone':'ok', 'gigaam':'error'}, ends
+
+            # Dropped stream is explicitly marked if queue fills.
+            g.QUEUE_BYTES = 2
+            records.clear()
+            async with connect(f'{root}/mono/fs01/11111111-1111-4111-8111-111111111111') as ws:
+                await ws.send(b'\x00'*4)
+                await ws.send(b'')
+                await ws.wait_closed()
+            ends = [r['status'] for r in records if r['event']=='stream_end']
+            assert ends == ['queue_overflow','queue_overflow'], ends
+    print('PASS: mono/stereo, three modes, EOF, backend error isolation, queue overflow')
+
+
+if __name__ == '__main__':
+    asyncio.run(main())
