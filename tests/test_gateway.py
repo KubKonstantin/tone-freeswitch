@@ -28,7 +28,7 @@ async def main():
                 if not part:
                     seen.append((model, bytes(data)))
                     await ws.send(json.dumps({'event':'transcript','phrase':{'text':'test','start_time':0,'end_time':1}}))
-                    if model == 'gigaam':
+                    if model != 'tone':
                         await ws.send(json.dumps({'event':'done'}))
                     await ws.close()
                     return
@@ -38,12 +38,14 @@ async def main():
 
     async with (serve(upstream('tone'), '127.0.0.1', 0) as a,
                 serve(upstream('gigaam'), '127.0.0.1', 0) as b,
+                serve(upstream('tinyasr'), '127.0.0.1', 0) as c,
                 serve(upstream('gigaam', True), '127.0.0.1', 0) as bad):
         g.URLS = {'tone': f'ws://127.0.0.1:{a.sockets[0].getsockname()[1]}',
-                  'gigaam': f'ws://127.0.0.1:{b.sockets[0].getsockname()[1]}'}
+                  'gigaam': f'ws://127.0.0.1:{b.sockets[0].getsockname()[1]}',
+                  'tinyasr': f'ws://127.0.0.1:{c.sockets[0].getsockname()[1]}'}
         async with serve(g.handler, '127.0.0.1', 0) as gateway:
             root = f'ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}'
-            for backend in ('tone', 'gigaam', 'both'):
+            for backend in ('tone', 'gigaam', 'tinyasr', 'tiny-asr', 'both', 'all', 'gigaam,tinyasr'):
                 g.ASR_BACKEND = backend
                 for route, payload, expected in [
                     ('mono',struct.pack('<2h', 1, 2), [struct.pack('<2h',1,2)]),
@@ -80,8 +82,23 @@ async def main():
                 await ws.wait_closed()
             ends = [r['status'] for r in records if r['event']=='stream_end']
             assert ends == ['queue_overflow','queue_overflow'], ends
-    print('PASS: mono/stereo, three modes, EOF, backend error isolation, queue overflow')
+    print('PASS: mono/stereo, all selection modes, EOF, backend error isolation, queue overflow')
 
 
 if __name__ == '__main__':
+    # Deltas can split a word. Keep original strings exactly, even raw-only text.
+    p = g.PhraseBuffer()
+    assert p.feed("здра", "здра", 320) == []
+    assert p.drain(2200) == []
+    out = p.feed("вствуйте как", "вствуйте как", 2400)
+    assert out == [("здравствуйте ", "здравствуйте как")], out
+    assert p.feed(" дела?", " дела", 2600) == []
+    out += p.drain(3400)
+    out += p.drain(3500, final=True)
+    assert "".join(t for t, _ in out) == "здравствуйте как дела?"
+    assert "".join(r for _, r in out) == "здравствуйте как дела"
+    p = g.PhraseBuffer()
+    assert p.feed("", "сырой", 320) == []
+    assert p.drain(320, final=True) == [("", "сырой")]
+    print("PASS: GigaAM split words, idle flush and exact raw/e2e reconstruction")
     asyncio.run(main())

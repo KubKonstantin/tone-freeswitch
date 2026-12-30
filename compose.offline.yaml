@@ -1,0 +1,12 @@
+# Warm/download images and GigaAM cache first, then recreate the project WITHOUT -v.
+# The ASR containers cannot route to the Internet. Gateway retains PBX ingress.
+services:
+  gigaam:
+    environment:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
+networks:
+  asr:
+    internal: true

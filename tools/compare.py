@@ -32,7 +32,7 @@ def records(paths):
                 yield obj
 
 
-def compare(paths, reference=None, allow_tone_timeout=False):
+def compare(paths, reference=None, allow_tone_timeout=False, models=None):
     chunks = defaultdict(list)
     ends, calls = {}, {}
     for r in records(paths):
@@ -52,6 +52,7 @@ def compare(paths, reference=None, allow_tone_timeout=False):
             latest[group] = key
     refs = {(r["call_id"], r["channel"]):r["text"] for r in records([reference])} if reference else {}
     totals = defaultdict(lambda: [0, 0, 0])
+    models = models or [m for m in ("tone", "gigaam", "tinyasr") if any(k[2] == m for k in latest)]
     pairs = sorted({key[:2] for key in latest})
     print(f"Call/channel pairs: {len(pairs)}")
     if not pairs:
@@ -59,7 +60,7 @@ def compare(paths, reference=None, allow_tone_timeout=False):
     for call, channel in pairs:
         print(f"\n{call} / {channel}")
         comparable = {}
-        for model in ("tone", "gigaam"):
+        for model in models:
             key = latest.get((call, channel, model))
             if key is None:
                 print(f"  {model}: missing")
@@ -69,7 +70,7 @@ def compare(paths, reference=None, allow_tone_timeout=False):
             # GigaAM emits text deltas with whitespace; T-one emits phrases.
             if model == "gigaam":
                 text = "".join(p["text"] for p in parts)
-                raw = "".join(p.get("raw") or p["text"] for p in parts)
+                raw = "".join(p["raw"] if p.get("raw") is not None else p["text"] for p in parts)
             else:
                 text = " ".join(p["text"] for p in parts)
                 raw = text
@@ -78,14 +79,14 @@ def compare(paths, reference=None, allow_tone_timeout=False):
             complete = (call_end.get("status") == "ok" and
                         abs(end["audio_sent_s"] - call_end.get("audio_s", -1)) < .01 and
                         (status == "ok" or (model == "tone" and status == "eof_timeout" and allow_tone_timeout)))
-            print(f"  {model}: {status}; sent={end['audio_sent_s']:.2f}s; first_text_ms={end['first_text_ms']}; complete={complete}")
+            print(f"  {model}: {status}; sent={end['audio_sent_s']:.2f}s; first_text_ms={end['first_text_ms']}; first_final_text_ms={end.get('first_final_text_ms')}; complete={complete}")
             print(f"    {text or '[no text]'}")
             if complete:
                 comparable[model] = (raw, end["audio_sent_s"])
         ref = refs.get((call, channel))
-        if ref is not None and len(comparable) == 2:
+        if ref is not None and len(models) >= 2 and len(comparable) == len(models):
             durations = [item[1] for item in comparable.values()]
-            if abs(durations[0] - durations[1]) >= .01:
+            if max(durations) - min(durations) >= .01:
                 print("  WER skipped: audio durations differ")
                 continue
             words = tokens(ref)
@@ -107,7 +108,7 @@ def compare(paths, reference=None, allow_tone_timeout=False):
             print("  No eligible pairs")
         for model, (errors, words, n) in totals.items():
             print(f"  {model}: {100*errors/words:.2f}% ({errors} errors / {words} words, {n} pairs)")
-        print("Reference should spell numbers as words; punctuation/case and ё/е are normalized.")
+        print("Reference should spell numbers as words for GigaAM raw; numeric normalization may differ across models. Punctuation/case and ё/е are normalized.")
 
 
 if __name__ == "__main__":
@@ -116,5 +117,9 @@ if __name__ == "__main__":
     p.add_argument("--reference", help="JSONL records: call_id, channel, text")
     p.add_argument("--allow-tone-eof-timeout", action="store_true",
                    help="Include T-one timeout after EOF only if full audio sent; final result may be incomplete")
+    p.add_argument("--models", help="Comma-separated model names; defaults to models in logs")
     args = p.parse_args()
-    compare(args.logs, args.reference, args.allow_tone_eof_timeout)
+    models = list(dict.fromkeys(args.models.split(","))) if args.models else None
+    if models and any(m not in ("tone", "gigaam", "tinyasr") for m in models):
+        p.error("Unknown model in --models")
+    compare(args.logs, args.reference, args.allow_tone_eof_timeout, models)

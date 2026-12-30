@@ -21,12 +21,16 @@ ASR_BACKEND = os.getenv("ASR_BACKEND", "tone")
 URLS = {
     "tone": os.getenv("TONE_WS", "ws://127.0.0.1:8080/api/ws"),
     "gigaam": os.getenv("GIGAAM_WS", "ws://127.0.0.1:8081/api/ws"),
+    "tinyasr": os.getenv("TINYASR_WS", "ws://127.0.0.1:8082/api/ws"),
 }
 HOST = os.getenv("BIND_HOST", "127.0.0.1")
 PORT = int(os.getenv("BIND_PORT", "9000"))
 LIMIT = int(os.getenv("MAX_CALLS", "1"))
 TIMEOUT = float(os.getenv("ASR_TIMEOUT", "30"))
 QUEUE_BYTES = int(float(os.getenv("QUEUE_SECONDS", "5")) * 16000)
+PHRASE_MAX_MS = int(os.getenv("GIGAAM_PHRASE_MAX_MS", "1500"))
+PHRASE_IDLE_MS = int(os.getenv("GIGAAM_PHRASE_IDLE_MS", "700"))
+PHRASE_MAX_CHARS = int(os.getenv("GIGAAM_PHRASE_MAX_CHARS", "160"))
 active = 0
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("asr")
@@ -35,14 +39,79 @@ log = logging.getLogger("asr")
 def selected():
     if ASR_BACKEND == "both":
         return ["tone", "gigaam"]
-    if ASR_BACKEND not in URLS:
-        raise ValueError("ASR_BACKEND must be tone, gigaam or both")
-    return [ASR_BACKEND]
+    if ASR_BACKEND == "all":
+        return list(URLS)
+    models = list(dict.fromkeys(x.strip().replace("tiny-asr", "tinyasr")
+                               for x in ASR_BACKEND.split(",")))
+    if not models or any(x not in URLS for x in models):
+        raise ValueError("ASR_BACKEND must be tone, gigaam, tinyasr, both, all or a comma-separated model list")
+    return models
 
 
 def record(**fields):
     print(json.dumps({"received_at": datetime.now(timezone.utc).isoformat(), **fields},
                      ensure_ascii=False), flush=True)
+
+
+class PhraseBuffer:
+    """Group GigaAM deltas without inventing spaces or cutting unconfirmed words.
+
+    E2E and raw are independent decoder heads. Preserve both exactly, including
+    leading whitespace. Raw deltas are emitted once, alongside the next output.
+    Audio-based timers are preferences, not hard deadlines: a trailing fragment
+    without a confirmed boundary waits for the next separator or EOF.
+    """
+    sentence = re.compile(r"[.!?…]+[»”\"')\]]*\s+")
+
+    def __init__(self):
+        self.text = ""
+        self.raw = ""
+        self.started_ms = None
+        self.last_text_ms = None
+
+    def feed(self, text, raw, audio_ms):
+        self.raw += text if raw is None else raw
+        if text:
+            if self.started_ms is None:
+                self.started_ms = audio_ms
+            self.text += text
+            self.last_text_ms = audio_ms
+        return self.drain(audio_ms)
+
+    def drain(self, audio_ms, final=False):
+        result = []
+        while self.text:
+            match = self.sentence.search(self.text)
+            age = audio_ms - self.started_ms if self.started_ms is not None else 0
+            idle = audio_ms - self.last_text_ms if self.last_text_ms is not None else 0
+            cut = 0
+            if final:
+                cut = len(self.text)
+            elif match:
+                cut = match.end()
+            elif (age >= PHRASE_MAX_MS or idle >= PHRASE_IDLE_MS
+                  or len(self.text) >= PHRASE_MAX_CHARS):
+                # The last whitespace confirms all preceding words. A sentence
+                # ending in punctuation can be emitted after the idle timeout.
+                if idle >= PHRASE_IDLE_MS and re.search(r"[.!?…][»”\"')\]]*$", self.text):
+                    cut = len(self.text)
+                else:
+                    spaces = list(re.finditer(r"\s+", self.text))
+                    if spaces:
+                        cut = spaces[-1].end()
+                    # Never emit a leading whitespace-only fragment.
+                    if not self.text[:cut].strip():
+                        cut = 0
+            if not cut:
+                break
+            result.append((self.text[:cut], self.raw))
+            self.text = self.text[cut:]
+            self.raw = ""
+            self.started_ms = audio_ms if self.text else None
+        if final and self.raw:
+            result.append(("", self.raw))
+            self.raw = ""
+        return result
 
 
 class BackendStream:
@@ -53,6 +122,8 @@ class BackendStream:
         self.queued = 0
         self.sent = 0
         self.first_ms = None
+        self.first_final_ms = None
+        self.phrase_buffer = PhraseBuffer() if model == "gigaam" else None
         self.status = "ok"
         self.task = asyncio.create_task(self.run())
 
@@ -78,25 +149,57 @@ class BackendStream:
         if not self.task.done() and self.status == "ok":
             self.queue.put_nowait(None)
 
+    def _timing(self):
+        return round((time.monotonic() - self.started) * 1000, 1)
+
+    def _transcript(self, kind, text, raw, start=None, end=None, model_audio_s=None, words=None):
+        elapsed = self._timing()
+        if self.first_final_ms is None and text.strip():
+            self.first_final_ms = elapsed
+        fields = dict(kind=kind, text=text, raw=raw, start=start, end=end,
+                      audio_sent_s=self.sent / 16000, model_audio_s=model_audio_s,
+                      elapsed_ms=elapsed)
+        if words is not None:
+            fields["words"] = words
+        self.log("transcript", **fields)
+
+    def _assembled(self, output):
+        for text, raw in output:
+            self._transcript("assembled", text, raw)
+
     def emit(self, msg):
-        if msg.get("event") != "transcript":
+        event = msg.get("event")
+        if event == "partial":
+            # TinyASR previews replace the preceding partial; WER ignores them.
+            text = msg.get("text", "")
+            if text.strip() and self.first_ms is None:
+                self.first_ms = self._timing()
+            self.log("partial", kind="preview", text=text,
+                     audio_sent_s=self.sent / 16000,
+                     model_audio_s=msg.get("audio_received_s"), elapsed_ms=self._timing())
+            return
+        if event != "transcript":
             return
         phrase = msg["phrase"]
-        if not phrase.get("text") and not phrase.get("raw"):
+        text, raw = phrase.get("text", ""), phrase.get("raw")
+        if not text and not raw:
             return
-        elapsed = (time.monotonic() - self.started) * 1000
         if self.first_ms is None:
-            self.first_ms = round(elapsed, 1)
-        self.log("transcript", kind=msg.get("kind", "phrase"), text=phrase.get("text", ""),
-                 raw=phrase.get("raw"), start=phrase.get("start_time"), end=phrase.get("end_time"),
-                 audio_sent_s=self.sent / 16000, model_audio_s=msg.get("audio_received_s"),
-                 elapsed_ms=round(elapsed, 1))
+            self.first_ms = self._timing()
+        if self.phrase_buffer is not None and msg.get("kind") == "delta":
+            self._assembled(self.phrase_buffer.feed(text, raw, self.sent / 16))
+        else:
+            self._transcript(msg.get("kind", "phrase"), text, raw,
+                             phrase.get("start_time"), phrase.get("end_time"),
+                             msg.get("audio_received_s"), phrase.get("words"))
 
     async def ready(self, ws):
         async with asyncio.timeout(TIMEOUT):
             while True:
                 msg = json.loads(await ws.recv())
                 if msg.get("event") == "ready":
+                    if self.phrase_buffer is not None:
+                        self._assembled(self.phrase_buffer.drain(self.sent / 16))
                     return
                 self.emit(msg)
 
@@ -112,14 +215,14 @@ class BackendStream:
                         return
                     self.emit(msg)
         except ConnectionClosedOK:
-            if self.model == "gigaam":
+            if self.model != "tone":
                 self.status = "missing_done"
         except TimeoutError:
             self.status = "eof_timeout"
 
     async def run(self):
         try:
-            async with connect(URLS[self.model], open_timeout=10, close_timeout=2, compression=None) as ws:
+            async with connect(URLS[self.model], open_timeout=10, close_timeout=2, compression=None, proxy=None) as ws:
                 await self.ready(ws)
                 while True:
                     data = await self.queue.get()
@@ -140,8 +243,11 @@ class BackendStream:
             log.exception("Backend failed: %s %s %s", self.model, self.call, self.channel)
 
     def summary(self):
+        # EOF (or failed capture): preserve all received text, never lose suffix.
+        if self.phrase_buffer is not None:
+            self._assembled(self.phrase_buffer.drain(self.sent / 16, final=True))
         self.log("stream_end", status=self.status, audio_sent_s=self.sent / 16000,
-                 first_text_ms=self.first_ms,
+                 first_text_ms=self.first_ms, first_final_text_ms=self.first_final_ms,
                  wall_ms=round((time.monotonic() - self.started) * 1000, 1))
 
 
@@ -217,7 +323,7 @@ async def replay(filename, call_id, url, realtime=True):
         if channels not in (1, 2) or (wav.getsampwidth(), wav.getframerate()) != (2, 8000):
             raise ValueError("Expected WAV: mono/stereo PCM16 8000 Hz")
         route = "mono" if channels == 1 else "audio"
-        async with connect(f"{url}/{route}/replay/{call_id}", close_timeout=2) as ws:
+        async with connect(f"{url}/{route}/replay/{call_id}", close_timeout=2, proxy=None) as ws:
             start = time.monotonic()
             frames = 0
             while data := wav.readframes(800):
@@ -246,7 +352,7 @@ async def main():
         await replay(args.replay, call_id, args.url, not args.fast)
         return
     selected()
-    if LIMIT < 1 or QUEUE_BYTES < 1 or TIMEOUT <= 0:
+    if LIMIT < 1 or QUEUE_BYTES < 1 or TIMEOUT <= 0 or min(PHRASE_MAX_MS, PHRASE_IDLE_MS, PHRASE_MAX_CHARS) < 1:
         raise ValueError("Invalid gateway limits")
     async with serve(handler, HOST, PORT, compression=None,
                      max_size=65536, max_queue=8):

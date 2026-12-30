@@ -6,6 +6,7 @@ x-logging: &logging
 services:
   tone:
     profiles: ['tone']
+    networks: [asr]
     build: ./tone
     image: local/tone-greedy:0.1.0
     restart: unless-stopped
@@ -22,12 +23,15 @@ services:
     logging: *logging
   gigaam:
     profiles: ['gigaam']
+    networks: [asr]
     build: ./gigaam
     image: local/gigaam-v4:dev
     restart: unless-stopped
     cpus: ${GIGAAM_CPUS:-1.6}
     mem_limit: ${GIGAAM_MEMORY:-2800m}
     environment:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
       GIGAAM_CONTEXT_MS: ${GIGAAM_CONTEXT_MS:-320}
       GIGAAM_THREADS: ${GIGAAM_THREADS:-2}
       GIGAAM_REVISION: ${GIGAAM_REVISION:-rnnt}
@@ -42,8 +46,31 @@ services:
       retries: 10
       start_period: 15m
     logging: *logging
+  tinyasr:
+    profiles: ['tinyasr']
+    networks: [asr]
+    build: ./tinyasr
+    image: local/tinyasr:dev
+    restart: unless-stopped
+    cpus: ${TINYASR_CPUS:-1.6}
+    mem_limit: ${TINYASR_MEMORY:-768m}
+    environment:
+      TINYASR_LANG: ${TINYASR_LANG:-ru}
+      TINYASR_THREADS: ${TINYASR_THREADS:-2}
+      TINYASR_BEAM: ${TINYASR_BEAM:-4}
+      TINYASR_LOW_CPU: ${TINYASR_LOW_CPU:-0}
+    ports:
+      - '127.0.0.1:8082:8082'
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8082/health", timeout=3).close()']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    logging: *logging
   gateway:
-    profiles: ['tone', 'gigaam']
+    profiles: ['tone', 'gigaam', 'tinyasr']
+    networks: [ingress, asr]
     build: ./gateway
     image: local/tone-gateway:dev
     restart: unless-stopped
@@ -53,6 +80,10 @@ services:
       ASR_BACKEND: ${ASR_BACKEND:-tone}
       TONE_WS: ws://tone:8080/api/ws
       GIGAAM_WS: ws://gigaam:8081/api/ws
+      TINYASR_WS: ws://tinyasr:8082/api/ws
+      GIGAAM_PHRASE_MAX_MS: ${GIGAAM_PHRASE_MAX_MS:-1500}
+      GIGAAM_PHRASE_IDLE_MS: ${GIGAAM_PHRASE_IDLE_MS:-700}
+      GIGAAM_PHRASE_MAX_CHARS: ${GIGAAM_PHRASE_MAX_CHARS:-160}
       BIND_HOST: 0.0.0.0
       BIND_PORT: '9000'
       MAX_CALLS: ${MAX_CALLS:-1}
@@ -63,3 +94,6 @@ services:
     logging: *logging
 volumes:
   gigaam-cache:
+networks:
+  ingress: {}
+  asr: {}
